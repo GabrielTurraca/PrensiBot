@@ -102,6 +102,33 @@ Si vas a enviarnos las fotos de tu escuela, ¡aguardamos el envío! Si es por ot
 
 const bienvenidaEnviada = new Map(); // JID -> timestamp de último envío de bienvenida
 const processedMessageIds = new Map(); // msgId -> timestamp (TTL 1 hora)
+const sentMessagesCache = new Map(); // msgId -> { message, timestamp } (TTL 30 min para retries de Baileys)
+const SENT_MSG_CACHE_TTL_MS = 30 * 60 * 1000;
+const SENT_MSG_CACHE_MAX = 300;
+
+function limpiarSentMessagesCache(ahora = Date.now()) {
+    for (const [id, entry] of sentMessagesCache.entries()) {
+        if (ahora - entry.timestamp > SENT_MSG_CACHE_TTL_MS) {
+            sentMessagesCache.delete(id);
+        }
+    }
+    while (sentMessagesCache.size > SENT_MSG_CACHE_MAX) {
+        const oldestKey = sentMessagesCache.keys().next().value;
+        if (!oldestKey) break;
+        sentMessagesCache.delete(oldestKey);
+    }
+}
+
+function registrarMensajeEnviado(sentMsg) {
+    const id = sentMsg?.key?.id;
+    const message = sentMsg?.message;
+    if (!id || !message) return;
+    const ahora = Date.now();
+    sentMessagesCache.set(id, { message, timestamp: ahora });
+    if (sentMessagesCache.size > SENT_MSG_CACHE_MAX) {
+        limpiarSentMessagesCache(ahora);
+    }
+}
 
 function esMensajeDuplicado(msgId) {
     if (!msgId) return false;
@@ -323,6 +350,7 @@ function limpiarMapaBienvenida(maxEdadMs = 24 * 60 * 60 * 1000) {
             }
         }
     }
+    limpiarSentMessagesCache(ahora);
 }
 
 async function rotarLogsGrandes(maxBytes = 10 * 1024 * 1024) {
@@ -1054,7 +1082,17 @@ async function iniciarBot() {
         markOnlineOnConnect: true,
         syncFullHistory: false,
         shouldSyncHistoryMessage: () => true,
-        getMessage: async () => ({ conversation: "" })
+        getMessage: async (key) => {
+            const id = key?.id;
+            if (!id) return undefined;
+            const entry = sentMessagesCache.get(id);
+            if (!entry) return undefined;
+            if (Date.now() - entry.timestamp > SENT_MSG_CACHE_TTL_MS) {
+                sentMessagesCache.delete(id);
+                return undefined;
+            }
+            return entry.message;
+        }
     };
 
     if (cachedBaileysVersion) {
@@ -1062,6 +1100,13 @@ async function iniciarBot() {
     }
 
     const sock = makeWASocket(sockOptions);
+
+    const originalSendMessage = sock.sendMessage.bind(sock);
+    sock.sendMessage = async (jid, content, options) => {
+        const sentMsg = await originalSendMessage(jid, content, options);
+        registrarMensajeEnviado(sentMsg);
+        return sentMsg;
+    };
     
     sockGlobal = sock;
 

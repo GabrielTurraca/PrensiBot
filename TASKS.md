@@ -22,6 +22,15 @@ Este archivo sirve como nexo de comunicación entre **Gemini (Navegador)**, **Cl
 
 ## ✅ Tareas Completadas
 
+- [x] **[2026-11-26] Corrección de Mensajes Vacíos en Reintentos de Baileys y Optimización de Recursos en VPS**
+  - **Fix de `getMessage` en Baileys (`app.js`)**:
+    - Reemplazado el stub `getMessage: async () => ({ conversation: "" })` por una caché en memoria con TTL de 30 minutos y límite de 300 mensajes (`sentMessagesCache`, `registrarMensajeEnviado`, `limpiarSentMessagesCache`) alimentada automáticamente mediante wrapper de `sock.sendMessage`.
+    - Ante solicitudes de reintento (*retry receipts* de Signal), Baileys ahora reenvía el contenido real si está en caché o devuelve `undefined` para evitar el envío de mensajes vacíos.
+    - Integrada la limpieza de `sentMessagesCache` en `limpiarMapaBienvenida()`.
+  - **Limpieza de Servicios Docker en VPS (`prensi-bot-server`)**:
+    - Detenidos y deshabilitado el reinicio automático (`--restart=no`) de `n8n-main`, `n8n-worker`, `n8n-postgres` y `n8n-redis` (en desuso y generando bucle de reinicios por `Command "n8n" not found`), manteniendo `n8n-caddy` activo y los volúmenes preservados.
+  - **Despliegue y Verificación**: Validada sintaxis (`node --check app.js`), desplegado en `prensi-bot-server`, `pm2 restart prensi-bot` verificado `online` y endpoints HTTPS respondiendo en `< 1s`.
+
 - [x] **[2026-11-11] Mejoras de Resiliencia en Prensi Bot y Optimización de Búsqueda de Instancia en Oracle Cloud (OCI)**
   - **Prensi Bot (`app.js`, `certificados-optimizado.js`, `package.json`)**:
     - **Persistencia y Recuperación de Sesiones Activas**: Implementado `./temp/sesiones_activas.json` (`guardarSesionesActivas` y `rehidratarSesionesActivas`) para conservar envíos en curso ante reinicios de PM2 y reanudar automáticamente su subida a Google Drive al reconectar WhatsApp.
