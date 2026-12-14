@@ -20,9 +20,9 @@
   "license": "ISC",
   "dependencies": {
     "@whiskeysockets/baileys": "^7.2.2",
-    "dotenv": "^16.4.5",
-    "googleapis": "^144.0.0",
-    "node-cron": "^3.0.3",
+    "dotenv": "^18.0.10",
+    "googleapis": "^178.1.1",
+    "node-cron": "^4.6.0",
     "qrcode-terminal": "^0.12.0",
     "sql.js": "^1.17.0"
   }
