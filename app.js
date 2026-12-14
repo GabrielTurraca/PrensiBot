@@ -1288,7 +1288,8 @@ async function iniciarBot() {
         if (type !== "notify" && type !== "append") return;
 
         for (const msg of messages) {
-            if (!msg.message || msg.key.fromMe) continue;
+            if (!msg.message) continue;
+            if (msg.key.fromMe) continue;
             
             const msgId = msg.key.id;
             if (esMensajeDuplicado(msgId)) {
@@ -1307,11 +1308,11 @@ async function iniciarBot() {
             }
 
             const rawJid = msg.key.remoteJid || "";
-            const senderPn = msg.key.senderPn || "";
+            const senderPn = msg.key.remoteJidAlt || msg.key.senderPn || "";
             const participant = msg.key.participant || msg.participant || "";
 
             // Seleccionar el JID de número telefónico real si el mensaje viene identificado con @lid
-            const numero = (senderPn && senderPn.endsWith("@s.whatsapp.net")) ? senderPn : (rawJid.endsWith("@lid") ? rawJid.replace("@lid", "@s.whatsapp.net") : rawJid);
+            const numero = (senderPn && senderPn.endsWith("@s.whatsapp.net")) ? senderPn : (rawJid.endsWith("@lid") ? rawJid : rawJid);
 
             const messageContent = obtenerMensajeInterno(msg.message);
             if (!messageContent) continue;
