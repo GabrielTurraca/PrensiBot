@@ -1,4 +1,4 @@
-import initSqlJs from "sql.js";
+import { DatabaseSync } from "node:sqlite";
 import { BufferJSON, initAuthCreds, proto } from "@whiskeysockets/baileys";
 import fsPromises from "fs/promises";
 import { existsSync } from "fs";
@@ -11,22 +11,18 @@ function fixLegacyFileName(file) {
 }
 
 /**
- * Adaptador de estado de autenticación de Baileys respaldado por SQLite (sql.js / WASM)
- * con mutex secuencial y escritura atómica (archivo temporal + rename).
- * Funciona de forma idéntica en Node 20+ y Windows/Linux sin compilación nativa,
- * evitando corrupción de claves Signal ("Bad MAC") y migrando ./auth_info/ automáticamente.
+ * Adaptador de estado de autenticación de Baileys respaldado por SQLite nativo (node:sqlite)
+ * en modo WAL con mutex secuencial y transacciones atómicas.
+ * Evita corrupción de claves Signal ("Bad MAC") por escrituras concurrentes y migra
+ * automáticamente archivos existentes desde `legacyAuthDir` si la base aún no tiene credenciales.
  */
 export async function useSqliteAuthState(dbPath = "./auth_info.db", legacyAuthDir = "./auth_info") {
-  const SQL = await initSqlJs();
-  let db;
-  if (existsSync(dbPath)) {
-    const fileBuf = await fsPromises.readFile(dbPath);
-    db = new SQL.Database(fileBuf);
-  } else {
-    db = new SQL.Database();
-  }
+  const db = new DatabaseSync(dbPath);
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA synchronous = NORMAL;");
+  db.exec("PRAGMA busy_timeout = 5000;");
 
-  db.run(`
+  db.exec(`
     CREATE TABLE IF NOT EXISTS auth_state (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL,
@@ -34,16 +30,16 @@ export async function useSqliteAuthState(dbPath = "./auth_info.db", legacyAuthDi
     );
   `);
 
+  const stmtGet = db.prepare("SELECT value FROM auth_state WHERE key = ?");
+  const stmtSet = db.prepare(`
+    INSERT INTO auth_state (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `);
+  const stmtDel = db.prepare("DELETE FROM auth_state WHERE key = ?");
+
   let writeChain = Promise.resolve();
   let closed = false;
-
-  const persistToDisk = async () => {
-    if (closed) return;
-    const data = Buffer.from(db.export());
-    const tmpPath = `${dbPath}.tmp`;
-    await fsPromises.writeFile(tmpPath, data);
-    await fsPromises.rename(tmpPath, dbPath);
-  };
 
   const enqueueWrite = (fn) => {
     const next = writeChain.then(fn, fn);
@@ -52,16 +48,10 @@ export async function useSqliteAuthState(dbPath = "./auth_info.db", legacyAuthDi
   };
 
   const readData = (key) => {
-    const stmt = db.prepare("SELECT value FROM auth_state WHERE key = ?");
-    stmt.bind([key]);
-    let raw = null;
-    if (stmt.step()) {
-      raw = stmt.get()[0];
-    }
-    stmt.free();
-    if (!raw) return null;
+    const row = stmtGet.get(key);
+    if (!row) return null;
     try {
-      return JSON.parse(raw, BufferJSON.reviver);
+      return JSON.parse(row.value, BufferJSON.reviver);
     } catch (err) {
       console.error(`[authSqlite] Error deserializando clave ${key}:`, err.message);
       return null;
@@ -69,27 +59,20 @@ export async function useSqliteAuthState(dbPath = "./auth_info.db", legacyAuthDi
   };
 
   const applyEntries = (entries) => {
+    if (closed) return;
     const now = Date.now();
-    db.run("BEGIN TRANSACTION;");
+    db.exec("BEGIN TRANSACTION;");
     try {
-      const stmtSet = db.prepare(`
-        INSERT INTO auth_state (key, value, updated_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      `);
-      const stmtDel = db.prepare("DELETE FROM auth_state WHERE key = ?");
       for (const [key, value] of entries) {
         if (value === null || value === undefined) {
-          stmtDel.run([key]);
+          stmtDel.run(key);
         } else {
-          stmtSet.run([key, JSON.stringify(value, BufferJSON.replacer), now]);
+          stmtSet.run(key, JSON.stringify(value, BufferJSON.replacer), now);
         }
       }
-      stmtSet.free();
-      stmtDel.free();
-      db.run("COMMIT;");
+      db.exec("COMMIT;");
     } catch (err) {
-      db.run("ROLLBACK;");
+      db.exec("ROLLBACK;");
       throw err;
     }
   };
@@ -112,7 +95,6 @@ export async function useSqliteAuthState(dbPath = "./auth_info.db", legacyAuthDi
         }
         if (entries.length > 0) {
           applyEntries(entries);
-          await persistToDisk();
           console.log(`💾 [authSqlite] Migradas ${entries.length} claves desde ${legacyAuthDir} hacia ${dbPath}`);
         }
       }
@@ -125,7 +107,6 @@ export async function useSqliteAuthState(dbPath = "./auth_info.db", legacyAuthDi
   if (!creds) {
     creds = initAuthCreds();
     applyEntries([["creds", creds]]);
-    await persistToDisk();
   }
 
   const state = {
@@ -143,7 +124,7 @@ export async function useSqliteAuthState(dbPath = "./auth_info.db", legacyAuthDi
         return data;
       },
       set: async (data) => {
-        return enqueueWrite(async () => {
+        return enqueueWrite(() => {
           const entries = [];
           for (const category in data) {
             for (const id in data[category]) {
@@ -153,7 +134,6 @@ export async function useSqliteAuthState(dbPath = "./auth_info.db", legacyAuthDi
           }
           if (entries.length > 0) {
             applyEntries(entries);
-            await persistToDisk();
           }
         });
       }
@@ -161,34 +141,31 @@ export async function useSqliteAuthState(dbPath = "./auth_info.db", legacyAuthDi
   };
 
   const saveCreds = async () => {
-    return enqueueWrite(async () => {
+    return enqueueWrite(() => {
       applyEntries([["creds", state.creds]]);
-      await persistToDisk();
     });
   };
 
   const pruneOldKeys = (maxAgeMs = DEFAULT_PRUNE_AGE_MS) => {
     const cutoff = Date.now() - maxAgeMs;
-    db.run(
-      "DELETE FROM auth_state WHERE updated_at < ? AND (key LIKE 'pre-key-%' OR key LIKE 'session-%')",
-      [cutoff]
-    );
-    return db.getRowsModified();
+    const res = db.prepare(`
+      DELETE FROM auth_state
+      WHERE updated_at < ?
+        AND (key LIKE 'pre-key-%' OR key LIKE 'session-%')
+    `).run(cutoff);
+    return res.changes;
   };
 
   const clearSessionKeys = async (prefix = "session-") => {
-    return enqueueWrite(async () => {
-      db.run("DELETE FROM auth_state WHERE key LIKE ?", [`${prefix}%`]);
-      const modified = db.getRowsModified();
-      await persistToDisk();
-      return modified;
+    return enqueueWrite(() => {
+      const res = db.prepare("DELETE FROM auth_state WHERE key LIKE ?").run(`${prefix}%`);
+      return res.changes;
     });
   };
 
   const close = async () => {
     await writeChain;
     if (!closed) {
-      await persistToDisk();
       closed = true;
       try {
         db.close();
