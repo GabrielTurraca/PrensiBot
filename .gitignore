@@ -1,5 +1,7 @@
 # Credenciales de sesión de WhatsApp
 auth_info/
+auth_info.db*
+cache_*.json
 
 # Credenciales de Google Drive API
 token.json

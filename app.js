@@ -1,5 +1,4 @@
 import makeWASocket, { 
-    useMultiFileAuthState, 
     downloadMediaMessage, 
     DisconnectReason,
     fetchLatestBaileysVersion,
@@ -15,6 +14,10 @@ import http from "http";
 import { iniciarRefrescoPeriodico, buscarCertificados, responderCertificadosWhatsApp } from "./certificados-optimizado.js";
 import { servirArchivoEstatico } from "./static-assets.js";
 import { obtenerSupervisores, filtrarSupervisores, precalentarSupervisores, responderSupervisoresWhatsApp } from "./supervisores-optimizado.js";
+import { useSqliteAuthState } from "./src/whatsapp/authSqlite.js";
+import { calcularSha256Archivo, MediaDeduplicator } from "./src/media/deduplicator.js";
+import { buscarContactoPorTelefono, cargarContactosEscuelas, getContactosCacheInfo } from "./src/agenda/contactos.js";
+import { isGeminiEnabled, transcribirAudioGemini, generarBorradorPrensaGemini } from "./src/ai/geminiAssistant.js";
 
 // Cargar variables de entorno desde .env si están presentes
 if (!process.env.PARENT_FOLDER_ID) {
@@ -98,7 +101,45 @@ const WELCOME_MESSAGE = `¡Hola! Te damos la bienvenida a la línea de Prensa y 
 
 Te recordamos que este número solo recibe y almacena material fotográfico o audiovisual para las redes sociales institucionales. No procesamos consultas administrativas, reclamos ni trámites generales.
 
-Si vas a enviarnos las fotos de tu escuela, ¡aguardamos el envío! Si es por otro trámite, por favor comunicate por las vías correspondientes. ¡Muchas gracias!`;
+Si vas a enviarnos las fotos de tu escuela, ¡aguardamos el envío! Cuando termines podés escribir *#listo* para subirlo de inmediato (o esperar 3 minutos). Escribí *#ayuda* para ver los atajos disponibles. ¡Muchas gracias!`;
+
+const mediaDeduplicator = new MediaDeduplicator();
+let authControl = null;
+let whatsappConnected = false;
+let lastConnectedAt = 0;
+
+function generarMenuAyuda(esGrupo = false) {
+    const lineas = [
+        "🤖 *Atajos disponibles — Prensi Bot 2026*\n",
+        "• *#agenda* / *#efemerides* — Muestra efemérides y aniversarios institucionales de los próximos 15 días.",
+        "• *#supervisores* _[región/nivel]_ — Busca supervisores (ej: `#supervisores xa pri`, `#supervisora inicial`).",
+        "• *#certificado <DNI>* / *#constancia <DNI>* — Busca certificados y constancias emitidas por DNI."
+    ];
+    if (!esGrupo) {
+        lineas.push("• *#listo* / *#enviar* — Sube de inmediato a Drive los archivos ya enviados sin esperar los 3 minutos.");
+        lineas.push("• *#recap* — Marca el envío actual como material para carpeta Recap.");
+    } else {
+        lineas.push("• *#estado* — Muestra el estado del servidor, RAM y cachés activas.");
+    }
+    lineas.push("• *#ayuda* / *#menu* — Muestra esta lista de comandos.");
+    return lineas.join("\n");
+}
+
+function generarReporteEstado() {
+    const mem = process.memoryUsage();
+    const uptimeMin = Math.floor(process.uptime() / 60);
+    const contactosInfo = getContactosCacheInfo();
+    return [
+        "📊 *Estado en vivo — Prensi Bot 2026*\n",
+        `• *WhatsApp:* ${whatsappConnected ? "🟢 Conectado" : "🔴 Desconectado"}`,
+        `• *Uptime:* ${uptimeMin} min`,
+        `• *RAM (RSS / Heap):* ${(mem.rss / 1048576).toFixed(1)} MB / ${(mem.heapUsed / 1048576).toFixed(1)} MB`,
+        `• *Sesiones activas:* ${sesiones.size}`,
+        `• *Envíos pendientes de reporte:* ${enviosNuevos}`,
+        `• *Directorio Escuelas:* ${contactosInfo.total} registros`,
+        `• *IA Gemini:* ${isGeminiEnabled() ? "✅ Activa" : "⚪ Inactiva (sin GEMINI_API_KEY)"}`
+    ].join("\n");
+}
 
 const bienvenidaEnviada = new Map(); // JID -> timestamp de último envío de bienvenida
 const processedMessageIds = new Map(); // msgId -> timestamp (TTL 1 hora)
@@ -889,12 +930,24 @@ async function procesarColaDescargas(sesion, sock, numero) {
             const filePath = `${TEMP_DIR}/${fileName}`;
             
             await fsPromises.writeFile(filePath, buffer);
+            const fileHash = await calcularSha256Archivo(filePath).catch(() => null);
+
+            if (fileHash && mediaDeduplicator.has(fileHash)) {
+                await fsPromises.unlink(filePath).catch(() => {});
+                logMessage("info", `[DEDUP SESION ${sesion.sessionId}] Archivo duplicado omitido (${fileHash.slice(0, 10)}...)`, { evento: "descarga_duplicada", numero, sessionId: sesion.sessionId });
+                if (item.msg?.key) {
+                    sock.sendMessage(numero, { react: { text: "♻️", key: item.msg.key } }).catch(() => {});
+                }
+                continue;
+            }
+
             sesion.bytesDescargados = (sesion.bytesDescargados || 0) + buffer.length;
             
             sesion.archivosLocales.push({
                 path: filePath,
                 name: fileName,
-                mimeType: mime
+                mimeType: mime,
+                hash: fileHash
             });
             await guardarSesionesActivas();
             logMessage("info", `[DESCARGA SESION ${sesion.sessionId}] Guardado archivo local: ${fileName} (${(buffer.length / (1024 * 1024)).toFixed(2)} MB). Total acumulado: ${(sesion.bytesDescargados / (1024 * 1024)).toFixed(1)} MB`, { evento: "descarga_exito", numero, sessionId: sesion.sessionId });
@@ -933,7 +986,10 @@ function evaluarTimeoutSubidaDrive(sesion, sock, numero, delayMs = 180000) {
                 const month = String(now.getMonth() + 1).padStart(2, '0');
                 const day = String(now.getDate()).padStart(2, '0');
                 const numLimpio = numero.split('@')[0];
-                let carpetaName = `${year}${month}${day}_${numLimpio}`;
+                const contacto = await buscarContactoPorTelefono(numLimpio, sheets, SPREADSHEET_ID).catch(() => null);
+                let carpetaName = contacto?.nombreFolder
+                    ? `${year}${month}${day}_${contacto.nombreFolder}_${numLimpio}`
+                    : `${year}${month}${day}_${numLimpio}`;
                 
                 if (sesion.esRecap) {
                     carpetaName = `${year}${month}${day}_Recap`;
@@ -946,11 +1002,21 @@ function evaluarTimeoutSubidaDrive(sesion, sock, numero, delayMs = 180000) {
                 }
                 
                 let subidosConExito = 0;
+                const transcripciones = [];
                 for (const archivo of sesion.archivosLocales) {
                     if (existsSync(archivo.path)) {
                         logMessage("info", `[DRIVE SESION ${sesion.sessionId}] Subiendo archivo a Drive (Streaming con reintentos): ${archivo.name}`, { evento: "drive_subida_archivo", numero, sessionId: sesion.sessionId });
                         try {
+                            if (isGeminiEnabled() && archivo.mimeType?.startsWith("audio/")) {
+                                const transcripcion = await transcribirAudioGemini(archivo.path, archivo.mimeType);
+                                if (transcripcion) {
+                                    transcripciones.push(transcripcion);
+                                }
+                            }
                             await subirArchivoConReintentos(archivo.path, archivo.name, archivo.mimeType, carpeta.id);
+                            if (archivo.hash) {
+                                await mediaDeduplicator.add(archivo.hash, { name: archivo.name, folder: carpetaName });
+                            }
                             await fsPromises.unlink(archivo.path);
                             logMessage("info", `[DRIVE SESION ${sesion.sessionId}] Archivo subido y eliminado localmente: ${archivo.name}`, { evento: "drive_archivo_ok", numero, sessionId: sesion.sessionId });
                             subidosConExito++;
@@ -961,27 +1027,41 @@ function evaluarTimeoutSubidaDrive(sesion, sock, numero, delayMs = 180000) {
                 }
                 
                 if (subidosConExito > 0) {
-                    // Si el usuario envió textos o epígrafes durante la sesión, subirlos como info_envio.txt
-                    if (Array.isArray(sesion.textosEnviados) && sesion.textosEnviados.length > 0) {
+                    // Si el usuario envió textos, epígrafes, audios transcriptos o escuela identificada, generar info_envio.txt
+                    const tieneTextos = Array.isArray(sesion.textosEnviados) && sesion.textosEnviados.length > 0;
+                    if (tieneTextos || transcripciones.length > 0 || contacto) {
                         try {
                             const fechaStr = now.toLocaleString("es-AR", { timeZone: "America/Argentina/Buenos_Aires" });
-                            const contenidoInfo = [
+                            const borradorIA = isGeminiEnabled() && (tieneTextos || transcripciones.length > 0)
+                                ? await generarBorradorPrensaGemini({ textos: sesion.textosEnviados, transcripciones, escuela: contacto })
+                                : null;
+                            const lineasInfo = [
                                 "==================================================",
                                 "INFORMACIÓN Y EPÍGRAFES DEL ENVÍO - PRENSI BOT",
                                 "==================================================",
                                 `Remitente (WhatsApp): +${numLimpio} (https://wa.me/${numLimpio})`,
+                                ...(contacto ? [`Institución identificada: ${contacto.institucion}${contacto.localidad ? ` (${contacto.localidad})` : ""}`] : []),
                                 `Fecha de procesamiento: ${fechaStr}`,
                                 `Archivos subidos en la sesión: ${subidosConExito}`,
-                                "--------------------------------------------------",
-                                "MENSAJES / DESCRIPCIÓN ENVIADA POR EL USUARIO:",
-                                "",
-                                ...sesion.textosEnviados.map((t, i) => `[${t.hora}] Mensaje ${i + 1}:\n${t.texto}\n`),
-                                "=================================================="
-                            ].join("\n");
+                                "--------------------------------------------------"
+                            ];
+                            if (tieneTextos) {
+                                lineasInfo.push("MENSAJES / DESCRIPCIÓN ENVIADA POR EL USUARIO:", "");
+                                lineasInfo.push(...sesion.textosEnviados.map((t, i) => `[${t.hora}] Mensaje ${i + 1}:\n${t.texto}\n`));
+                            }
+                            if (transcripciones.length > 0) {
+                                lineasInfo.push("--------------------------------------------------", "TRANSCRIPCIÓN AUTOMÁTICA DE AUDIO(S):", "");
+                                lineasInfo.push(...transcripciones.map((tr, i) => `[Audio ${i + 1}]:\n${tr}\n`));
+                            }
+                            if (borradorIA) {
+                                lineasInfo.push("--------------------------------------------------", "BORRADOR SUGERIDO PARA REDES (IA):", "", borradorIA, "");
+                            }
+                            lineasInfo.push("==================================================");
+                            const contenidoInfo = lineasInfo.join("\n");
                             const infoBuffer = Buffer.from(contenidoInfo, "utf8");
                             const nombreInfo = sesion.esRecap ? `info_envio_${numLimpio}_${Date.now()}.txt` : `info_envio_${Date.now()}.txt`;
                             await subirArchivoStream(infoBuffer, nombreInfo, "text/plain; charset=utf-8", carpeta.id);
-                            logMessage("info", `[DRIVE SESION ${sesion.sessionId}] Archivo de epígrafe ${nombreInfo} subido con éxito (${sesion.textosEnviados.length} mensaje(s)).`, { evento: "drive_info_txt_ok", numero, sessionId: sesion.sessionId });
+                            logMessage("info", `[DRIVE SESION ${sesion.sessionId}] Archivo de epígrafe ${nombreInfo} subido con éxito.`, { evento: "drive_info_txt_ok", numero, sessionId: sesion.sessionId });
                         } catch (txtErr) {
                             logMessage("warn", `⚠️ [DRIVE SESION ${sesion.sessionId}] No se pudo subir info_envio.txt: ${txtErr.message}`, { evento: "drive_info_txt_error", numero, sessionId: sesion.sessionId });
                         }
@@ -1051,11 +1131,15 @@ async function iniciarBot() {
     
     if (!limpiezaInicialEjecutada) {
         limpiezaInicialEjecutada = true;
+        await mediaDeduplicator.load();
         await rehidratarSesionesActivas();
         await limpiarArchivosHuerfanos(24 * 60 * 60 * 1000);
     }
     
-    const { state, saveCreds } = await useMultiFileAuthState("./auth_info");
+    if (!authControl) {
+        authControl = await useSqliteAuthState("./auth_info.db", "./auth_info");
+    }
+    const { state, saveCreds } = authControl;
     
     if (!cachedBaileysVersion) {
         try {
@@ -1115,12 +1199,19 @@ async function iniciarBot() {
         if (qr) { console.log("\n📱 ESCANEA ESTE QR:\n"); QRCode.generate(qr, { small: true }); }
         
         if (connection === "close") {
+            whatsappConnected = false;
             disconnectTimestamp = Date.now();
             const statusCode = (lastDisconnect?.error)?.output?.statusCode;
             const errorMsg = lastDisconnect?.error?.message || "Desconexión de socket de WhatsApp";
             await registrarEventoConexion(`🔴 Desconexión de socket (Código: ${statusCode || "N/A"} - Error: ${errorMsg})`);
 
             const isLoggedOut = statusCode === DisconnectReason?.loggedOut || statusCode === 401;
+            const isSessionConflict = statusCode === 405 || statusCode === 409 || statusCode === 412;
+
+            if (isSessionConflict && authControl?.clearSessionKeys) {
+                console.warn(`⚠️ [AUTH] Código ${statusCode} detectado. Limpiando claves de sesión Signal obsoletas antes de reconectar...`);
+                await authControl.clearSessionKeys("session-").catch(() => {});
+            }
 
             if (isLoggedOut) {
                 console.error("🚨 [CRITICO] El bot fue deslogueado de WhatsApp (DisconnectReason.loggedOut / 401). Reconexión automática detenida.");
@@ -1142,6 +1233,8 @@ async function iniciarBot() {
         }
 
         if (connection === "open") {
+            whatsappConnected = true;
+            lastConnectedAt = Date.now();
             reconnectAttempts = 0; // Resetear backoff progresivo
             const ahora = Date.now();
 
@@ -1244,10 +1337,13 @@ async function iniciarBot() {
             // Normalizar texto (remover tildes/acentos y espacios iniciales)
             const textoLimpio = texto.trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 
-            // Detectar #agenda, #efemerides, #supervisores y #certificado/#constancia
+            // Detectar #agenda, #efemerides, #supervisores, #certificado/#constancia, #ayuda/#menu, #estado, #listo/#enviar
             const esComandoAgenda = /^#\s*(agenda|agendas|efemerid)/i.test(textoLimpio);
             const esComandoSupervisores = /^#\s*superv/i.test(textoLimpio);
             const esComandoCertificados = /^#\s*(certificad|constancia)/i.test(textoLimpio);
+            const esComandoAyuda = /^#\s*(ayuda|menu|comandos)/i.test(textoLimpio);
+            const esComandoEstado = /^#\s*estado\b/i.test(textoLimpio);
+            const esComandoListo = /^#\s*(listo|enviar|finalizar)\b/i.test(textoLimpio);
 
             // Ignorar strictly todo mensaje de grupo, canal, difusión o estado (salvo comandos autorizados en grupo)
             const isGroup = !!participant || 
@@ -1258,8 +1354,12 @@ async function iniciarBot() {
 
             if (isGroup) {
                 const isGroupChat = rawJid.includes("@g.us") || rawJid === REPORTE_GROUP_JID;
-                if (isGroupChat && (esComandoAgenda || esComandoSupervisores || esComandoCertificados)) {
-                    if (esComandoAgenda) {
+                if (isGroupChat && (esComandoAgenda || esComandoSupervisores || esComandoCertificados || esComandoAyuda || esComandoEstado)) {
+                    if (esComandoAyuda) {
+                        await sock.sendMessage(rawJid, { text: generarMenuAyuda(true) }).catch(() => {});
+                    } else if (esComandoEstado && rawJid === REPORTE_GROUP_JID) {
+                        await sock.sendMessage(rawJid, { text: generarReporteEstado() }).catch(() => {});
+                    } else if (esComandoAgenda) {
                         console.log(`[COMANDO AGENDA EN GRUPO] Recibido "${texto.trim()}" en ${rawJid}`);
                         try {
                             const respuestaAgenda = await obtenerResumenProximosDias(15);
@@ -1300,6 +1400,29 @@ async function iniciarBot() {
             }
 
             const targetJid = (numero && numero.endsWith("@s.whatsapp.net")) ? numero : rawJid;
+
+            if (esComandoAyuda) {
+                await sock.sendMessage(targetJid, { text: generarMenuAyuda(false) }).catch(() => {});
+                continue;
+            }
+
+            if (esComandoEstado && targetJid === ADMIN_NUMBER_JID) {
+                await sock.sendMessage(targetJid, { text: generarReporteEstado() }).catch(() => {});
+                continue;
+            }
+
+            if (esComandoListo) {
+                const sesionActiva = sesiones.get(numero);
+                if (sesionActiva && sesionActiva.archivosLocales.length > 0 && sesionActiva.activeDownloads === 0 && sesionActiva.downloadQueue.length === 0) {
+                    await sock.sendMessage(targetJid, { text: `⏳ Subiendo ${sesionActiva.archivosLocales.length} archivo(s) a Google Drive ahora mismo...` }).catch(() => {});
+                    evaluarTimeoutSubidaDrive(sesionActiva, sock, numero, 500);
+                } else if (sesionActiva && (sesionActiva.activeDownloads > 0 || sesionActiva.downloadQueue.length > 0)) {
+                    await sock.sendMessage(targetJid, { text: "⏳ Todavía estoy terminando de descargar los archivos enviados. En unos segundos comenzará la subida." }).catch(() => {});
+                } else {
+                    await sock.sendMessage(targetJid, { text: "ℹ️ No tienes archivos pendientes en cola para subir." }).catch(() => {});
+                }
+                continue;
+            }
 
             if (esComandoAgenda) {
                 console.log(`[COMANDO AGENDA PRIVADO] Recibido de ${numero.split('@')[0]} (Target JID: ${targetJid})`);
@@ -1410,6 +1533,7 @@ async function iniciarBot() {
                 }
 
                 if (esArchivo) {
+                    sock.sendMessage(targetJid, { react: { text: "📥", key: msg.key } }).catch(() => {});
                     sesion.downloadQueue.push({ msg, isImage, messageContent, sizeInBytes });
                     procesarColaDescargas(sesion, sock, numero);
                 } else if (sesion.activeDownloads === 0 && sesion.downloadQueue.length === 0) {
@@ -1435,7 +1559,12 @@ cron.schedule('0 3 * * *', async () => {
         await cargarDatosSheets(true);
         if (sheets) {
             await obtenerSupervisores(sheets, { forzar: true });
+            await cargarContactosEscuelas(sheets, SPREADSHEET_ID, { forzar: true });
         }
+        if (authControl?.pruneOldKeys) {
+            authControl.pruneOldKeys();
+        }
+        mediaDeduplicator.prune();
         console.log("✅ [CRON NOCTURNO 03:00 AM] Refresco automático nocturno completado exitosamente.");
     } catch (err) {
         console.error("❌ [CRON NOCTURNO 03:00 AM] Error durante refresco nocturno:", err.message);
@@ -1676,6 +1805,25 @@ function iniciarHttpServer() {
             }
         }
 
+        // 2.5 Healthcheck para monitoreo externo (UptimeRobot / Caddy)
+        if (req.method === "GET" && pathname === "/healthz") {
+            const mem = process.memoryUsage();
+            const desconectadoLargo = !whatsappConnected && disconnectTimestamp > 0 && (Date.now() - disconnectTimestamp) > 5 * 60 * 1000;
+            const status = desconectadoLargo ? "degraded" : "ok";
+            res.writeHead(desconectadoLargo ? 503 : 200, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({
+                status,
+                whatsappConnected,
+                lastConnectedAt: lastConnectedAt || null,
+                uptimeSec: Math.floor(process.uptime()),
+                rssMB: Math.round(mem.rss / 1048576),
+                heapUsedMB: Math.round(mem.heapUsed / 1048576),
+                activeSessions: sesiones.size,
+                driveReady: Boolean(drive)
+            }));
+            return;
+        }
+
         // 3. Rutas de la API (con Rate Limiting por IP)
         if (req.method === "GET" && req.url.startsWith("/api/")) {
             if (!verificarRateLimitApi(req, res)) return;
@@ -1785,9 +1933,12 @@ function iniciarHttpServer() {
 }
 
 async function apagarLimpio(signal) {
-    console.log(`\n🛑 Recibida señal ${signal}. Guardando contador, sesiones activas y cerrando servidor...`);
+    console.log(`\n🛑 Recibida señal ${signal}. Guardando contador, sesiones activas y cerrando base de datos...`);
     await guardarContador();
     await guardarSesionesActivas();
+    if (authControl?.close) {
+        await authControl.close();
+    }
     process.exit(0);
 }
 

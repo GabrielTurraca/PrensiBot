@@ -22,6 +22,12 @@ Este archivo sirve como nexo de comunicación entre **Gemini (Navegador)**, **Cl
 
 ## ✅ Tareas Completadas
 
+- [x] **[2026-12-14] Mejoras de Estabilidad (SQLite Auth), Deduplicación, UX en WhatsApp, IA Opcional y Tests**
+  - **SQLite Auth State (`src/whatsapp/authSqlite.js`, `app.js`)**: Migrado `useMultiFileAuthState("./auth_info")` a `useSqliteAuthState("./auth_info.db", "./auth_info")` con `better-sqlite3` en modo WAL, mutex secuencial, transacciones atómicas, migración automática de credenciales existentes, limpieza en `405`/`409`/`412` y cierre limpio en `apagarLimpio`.
+  - **Deduplicación e Identificación de Escuelas (`src/media/deduplicator.js`, `src/agenda/contactos.js`)**: Deduplicación por hash SHA-256 en streaming (`MediaDeduplicator`) e identificación automática de escuelas remitentes desde la pestaña `Contactos` de `SPREADSHEET_ID` para nombrar carpetas en Drive y enriquecer `info_envio_*.txt`.
+  - **Atajos UX, Observabilidad e IA Opcional (`app.js`, `src/ai/geminiAssistant.js`)**: Agregados reacción inmediata `📥`, comandos `#ayuda`/`#menu`, `#estado`, `#listo`/`#enviar`, endpoint `GET /healthz` y soporte opcional de Gemini (`GEMINI_API_KEY`) para transcripción de audios y borrador de copete en `info_envio_*.txt`.
+  - **Testing (`test/bot.test.js`, `package.json`)**: Suite nativa con `node --test` (`npm test`, 4/4 tests pasando).
+
 - [x] **[2026-11-26] Corrección de Mensajes Vacíos en Reintentos de Baileys y Optimización de Recursos en VPS**
   - **Fix de `getMessage` en Baileys (`app.js`)**:
     - Reemplazado el stub `getMessage: async () => ({ conversation: "" })` por una caché en memoria con TTL de 30 minutos y límite de 300 mensajes (`sentMessagesCache`, `registrarMensajeEnviado`, `limpiarSentMessagesCache`) alimentada automáticamente mediante wrapper de `sock.sendMessage`.
