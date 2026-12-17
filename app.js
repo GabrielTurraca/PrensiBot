@@ -4,6 +4,7 @@ import makeWASocket, {
     fetchLatestBaileysVersion,
     Browsers
 } from "@whiskeysockets/baileys";
+import crypto from "crypto";
 import { google } from "googleapis";
 import fsPromises from "fs/promises";
 import { existsSync, createReadStream, createWriteStream } from "fs";
@@ -33,6 +34,7 @@ const SECRET_PATH = "./client_secret.json";
 const TOKEN_PATH = "./token.json";
 const DOMAIN_NAME = process.env.DOMAIN_NAME || "prensi.macrointell.com.ar";
 const INTERNAL_API_TOKEN = process.env.INTERNAL_API_TOKEN || "";
+const PRENSA_WEBHOOK_TOKEN = (process.env.PRENSA_WEBHOOK_TOKEN || "").trim();
 const PARENT_FOLDER_ID = process.env.PARENT_FOLDER_ID || "1Q9Oi0PNtdMugEfYyB7Bn3m5poD0orB9e";
 const CERTIFICADOS_FOLDER_ID = process.env.CERTIFICADOS_FOLDER_ID || "1MGMFlTgHZS9ES3M3xS-o5G3XO_PxwyXG";
 const SPREADSHEET_ID = process.env.SPREADSHEET_ID || "1oClGXPhsNW3y2y7UxLs80V5abTd-WgaAoGEwqNT9S5k";
@@ -1771,6 +1773,51 @@ function esPeticionInternaAutorizada(req) {
     return esLoopback && !tieneProxyHeader;
 }
 
+function esWebhookPrensaAutorizado(req) {
+    if (!PRENSA_WEBHOOK_TOKEN) return false;
+    const authHeader = String(req.headers["authorization"] || "");
+    const apiKeyHeader = String(req.headers["x-api-key"] || "");
+    const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const provided = bearer || apiKeyHeader.trim();
+    if (!provided) return false;
+    const a = Buffer.from(provided, "utf8");
+    const b = Buffer.from(PRENSA_WEBHOOK_TOKEN, "utf8");
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function dividirMensajeWhatsApp(texto, maxLen = 3800) {
+    const clean = String(texto || "").trim();
+    if (!clean) return [];
+    if (clean.length <= maxLen) return [clean];
+    const chunks = [];
+    let resto = clean;
+    while (resto.length > maxLen) {
+        let corte = resto.lastIndexOf("\n", maxLen);
+        if (corte < Math.floor(maxLen * 0.5)) corte = maxLen;
+        chunks.push(resto.slice(0, corte).trim());
+        resto = resto.slice(corte).trim();
+    }
+    if (resto.length > 0) chunks.push(resto);
+    return chunks;
+}
+
+function formatearMensajeWebhookPrensa(data = {}) {
+    if (typeof data.message === "string" && data.message.trim().length > 0) {
+        return data.message.trim();
+    }
+    if (Array.isArray(data.items) && data.items.length > 0) {
+        const header = `📰 *Resumen Diario (${data.source || "Prensa"})*`;
+        const body = data.items.map((item, idx) => {
+            const comentarios = Array.isArray(item.suggestedComments) && item.suggestedComments.length > 0
+                ? `\n   💬 _Sugerencias:_ ${item.suggestedComments.slice(0, 3).join(" | ")}`
+                : "";
+            return `${idx + 1}. *${item.account || "Cuenta"}*\n   ${item.summary || ""}\n   🔗 ${item.url || ""}${comentarios}`;
+        }).join("\n\n");
+        return `${header}\n\n${body}`;
+    }
+    return "";
+}
+
 function iniciarHttpServer() {
     const server = http.createServer(async (req, res) => {
         const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -1886,6 +1933,73 @@ function iniciarHttpServer() {
                 res.end(JSON.stringify({ status: "error", message: errAgenda.message }));
                 return;
             }
+        }
+
+        if (req.method === "POST" && pathname === "/api/webhook/prensa") {
+            if (!PRENSA_WEBHOOK_TOKEN) {
+                res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+                res.end(JSON.stringify({ status: "error", message: "Webhook token not configured" }));
+                return;
+            }
+            if (!esWebhookPrensaAutorizado(req)) {
+                res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
+                res.end(JSON.stringify({ status: "error", message: "Unauthorized" }));
+                return;
+            }
+
+            let body = "";
+            let bodyTooLarge = false;
+            req.on("data", chunk => {
+                if (body.length + chunk.length > 262144) {
+                    bodyTooLarge = true;
+                    req.destroy();
+                    return;
+                }
+                body += chunk.toString();
+            });
+            req.on("end", async () => {
+                if (bodyTooLarge) {
+                    res.writeHead(413, { "Content-Type": "application/json; charset=utf-8" });
+                    res.end(JSON.stringify({ status: "error", message: "Payload too large" }));
+                    return;
+                }
+                try {
+                    const data = JSON.parse(body || "{}");
+                    const textoFinal = formatearMensajeWebhookPrensa(data);
+                    if (!textoFinal) {
+                        res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+                        res.end(JSON.stringify({ status: "error", message: "Empty message or items" }));
+                        return;
+                    }
+                    const chunks = dividirMensajeWhatsApp(textoFinal, 3800);
+                    const targetJid = data.target === "admin" ? ADMIN_NUMBER_JID : REPORTE_GROUP_JID;
+
+                    if (data.dryRun) {
+                        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+                        res.end(JSON.stringify({ status: "ok", dryRun: true, chunks: chunks.length, target: targetJid }));
+                        return;
+                    }
+
+                    if (!sockGlobal || !whatsappConnected) {
+                        res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+                        res.end(JSON.stringify({ status: "error", message: "WhatsApp not connected" }));
+                        return;
+                    }
+
+                    for (const part of chunks) {
+                        await sockGlobal.sendMessage(targetJid, { text: part });
+                    }
+                    logMessage("info", `[WEBHOOK PRENSA] Enviado reporte de ${data.source || "externo"} (${chunks.length} parte(s)) a ${targetJid}`, { evento: "webhook_prensa_ok" });
+                    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+                    res.end(JSON.stringify({ status: "success", sentChunks: chunks.length, target: targetJid }));
+                    return;
+                } catch (errWebhook) {
+                    console.error("Error procesando /api/webhook/prensa:", errWebhook);
+                    res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+                    res.end(JSON.stringify({ status: "error", message: "Invalid request" }));
+                }
+            });
+            return;
         }
 
         if (req.method === "POST" && pathname === "/send-message") {

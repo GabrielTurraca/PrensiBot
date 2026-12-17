@@ -22,6 +22,9 @@ Este archivo sirve como nexo de comunicación entre **Gemini (Navegador)**, **Cl
 
 ## ✅ Tareas Completadas
 
+- [x] **[2026-12-17] Webhook Externo de Prensa (`POST /api/webhook/prensa`) para `ControlDeCuentasRRSS`**
+  - **Endpoint seguro (`app.js`, `.env.example`)**: Agregado `POST /api/webhook/prensa` protegido con `Authorization: Bearer <PRENSA_WEBHOOK_TOKEN>` (comparación `crypto.timingSafeEqual`), soporte para `message` directo o formateo automático de `items`, división automática de mensajes largos (> 3800 caracteres), modo `dryRun` y envío hacia `REPORTE_GROUP_JID` (o `ADMIN_NUMBER_JID` con `target: "admin"`).
+
 - [x] **[2026-12-14] Mejoras de Estabilidad (SQLite Auth), Deduplicación, UX en WhatsApp, IA Opcional y Tests**
   - **SQLite Auth State (`src/whatsapp/authSqlite.js`, `app.js`)**: Migrado `useMultiFileAuthState("./auth_info")` a `useSqliteAuthState("./auth_info.db", "./auth_info")` con `better-sqlite3` en modo WAL, mutex secuencial, transacciones atómicas, migración automática de credenciales existentes, limpieza en `405`/`409`/`412` y cierre limpio en `apagarLimpio`.
   - **Deduplicación e Identificación de Escuelas (`src/media/deduplicator.js`, `src/agenda/contactos.js`)**: Deduplicación por hash SHA-256 en streaming (`MediaDeduplicator`) e identificación automática de escuelas remitentes desde la pestaña `Contactos` de `SPREADSHEET_ID` para nombrar carpetas en Drive y enriquecer `info_envio_*.txt`.
